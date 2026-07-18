@@ -1,0 +1,155 @@
+// This schema models the coordination state for distributed locking.
+// Route handlers call services in `src/services/**`, which issue queries through repositories in `src/repositories/**`.
+// Those repositories call the generated Prisma client, and a small raw SQL section locks scope rows with `FOR UPDATE`.
+// A junior engineer would often skip the separate scope table and try to infer everything from leases alone, which makes
+// version-based optimistic control and stale-holder cleanup much harder to reason about.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum UserRole {
+  ADMIN
+  OPERATOR
+  VIEWER
+}
+
+enum ScopeType {
+  RESOURCE
+  USER
+  JOB
+}
+
+enum LockMode {
+  PESSIMISTIC
+  OPTIMISTIC
+}
+
+enum LockStatus {
+  ACTIVE
+  RELEASED
+  EXPIRED
+  FAILED
+}
+
+enum FallbackStrategy {
+  RETURN_CONFLICT
+  QUEUE_RETRY
+  READ_ONLY_SNAPSHOT
+}
+
+enum LockEventType {
+  ACQUIRE_REQUESTED
+  ACQUIRED
+  ACQUIRE_REJECTED
+  RENEWED
+  RELEASED
+  EXPIRED
+  FALLBACK_TRIGGERED
+  SIMULATION_RECORDED
+}
+
+model User {
+  id          String           @id
+  name        String
+  role        UserRole
+  createdAt   DateTime         @default(now())
+  locks       LockLease[]      @relation("LeaseOwner")
+  events      LockAuditEvent[] @relation("AuditActor")
+  simulations SimulationRun[]  @relation("SimulationRequester")
+}
+
+model LockScope {
+  id                   String           @id @default(cuid())
+  scopeType            ScopeType
+  scopeKey             String
+  displayName          String
+  version              Int              @default(0)
+  // SENIOR NOTE: keeping the current pessimistic holder on the scope row lets us clear stale holders atomically.
+  activeLeaseId        String?          @unique
+  activeOwnerUserId    String?
+  activeMode           LockMode?
+  activeLeaseExpiresAt DateTime?
+  lastTransitionAt     DateTime         @default(now())
+  metadata             Json?
+  createdAt            DateTime         @default(now())
+  updatedAt            DateTime         @updatedAt
+
+  activeLease LockLease?       @relation("ActiveScopeLease", fields: [activeLeaseId], references: [id])
+  leases      LockLease[]      @relation("ScopeLeases")
+  events      LockAuditEvent[] @relation("ScopeEvents")
+  simulations SimulationRun[]  @relation("ScopeSimulations")
+
+  @@unique([scopeType, scopeKey])
+  @@index([activeLeaseExpiresAt])
+}
+
+model LockLease {
+  id               String           @id @default(cuid())
+  token            String           @unique
+  scopeId          String
+  ownerUserId      String
+  status           LockStatus
+  mode             LockMode
+  fallbackStrategy FallbackStrategy
+  expectedVersion  Int?
+  grantedVersion   Int?
+  expiresAt        DateTime
+  acquiredAt       DateTime         @default(now())
+  renewedAt        DateTime?
+  releasedAt       DateTime?
+  failureReason    String?
+  metadata         Json?
+  createdAt        DateTime         @default(now())
+  updatedAt        DateTime         @updatedAt
+
+  scope       LockScope        @relation("ScopeLeases", fields: [scopeId], references: [id])
+  owner       User             @relation("LeaseOwner", fields: [ownerUserId], references: [id])
+  activeScope LockScope?       @relation("ActiveScopeLease")
+  events      LockAuditEvent[] @relation("LeaseEvents")
+
+  @@index([scopeId, status])
+  @@index([ownerUserId, status])
+  @@index([expiresAt, status])
+}
+
+model LockAuditEvent {
+  id          String        @id @default(cuid())
+  scopeId     String?
+  lockId      String?
+  actorUserId String?
+  eventType   LockEventType
+  message     String
+  payload     Json?
+  createdAt   DateTime      @default(now())
+
+  scope LockScope? @relation("ScopeEvents", fields: [scopeId], references: [id])
+  lock  LockLease? @relation("LeaseEvents", fields: [lockId], references: [id])
+  actor User?      @relation("AuditActor", fields: [actorUserId], references: [id])
+
+  @@index([scopeId, createdAt])
+  @@index([lockId, createdAt])
+}
+
+model SimulationRun {
+  id                String     @id @default(cuid())
+  scopeId           String
+  requestedByUserId String
+  mode              LockMode
+  actorCount        Int
+  successCount      Int        @default(0)
+  failureCount      Int        @default(0)
+  startedAt         DateTime   @default(now())
+  finishedAt        DateTime?
+  summary           Json?
+
+  scope       LockScope @relation("ScopeSimulations", fields: [scopeId], references: [id])
+  requestedBy User      @relation("SimulationRequester", fields: [requestedByUserId], references: [id])
+
+  @@index([startedAt])
+}
