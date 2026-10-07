@@ -62,3 +62,32 @@
 - What it calls: `src/hooks/useLockDashboard.ts` and the dashboard presentational components.
 - What would break or become insecure if this file were wrong: Operators could misread system state or believe a failed mutation succeeded.
 - What a junior engineer would likely miswrite here: Putting business decisions in the component instead of delegating to APIs and services.
+
+## src/lib/auth/session.ts (added)
+- What it does: Resolves the demo user from header, cookie, env var, or the `"user-admin"` default (`src/lib/auth/session.ts:19-35`), and throws 401 only for unknown ids (`:37-45`).
+- What calls it: every route under `src/app/api/locks/**` and `src/app/api/simulations/run/route.ts` via `requireSession()`; `src/app/api/session/route.ts` via `getSessionFromRequest()`.
+- What it calls: `next/headers` `cookies()`, `src/data/demoUsers.ts`.
+- What would break or become insecure if this file were wrong: every permission decision downstream. As written, the fallback identity is the most privileged one.
+- What a junior engineer would likely miswrite here: Defaulting to a privileged user "for convenience" — which is what this file does.
+
+## Verified risk per file
+
+The "what would break" lines above are hypothetical regressions. This table records what is already true of the current code.
+
+| File | Already-present issue | Evidence | Severity in a lab / in production |
+| --- | --- | --- | --- |
+| `prisma/schema.prisma` | No migrations, no seed; `User` rows required by foreign keys are never created by the app | `:57-65`, `:112`, `:133`; `prisma/` contains only this file | blocks first run / n.a. |
+| `prisma/schema.prisma` | `User.role` exists but is never read; roles come from `src/data/demoUsers.ts` | `:60`; `src/lib/auth/session.ts:28` | low / medium (two sources of truth) |
+| `src/lib/auth/permissions.ts` | Operators may renew/release any lease; viewers may acquire | `:25`, `:43` | intended / high for a lock service |
+| `src/lib/auth/session.ts` | Anonymous request = ADMIN | `:19`, `:26` | demo / critical if copied |
+| `src/repositories/lockScopeRepository.ts` | `assignActiveHolder()` hard-codes `PESSIMISTIC`; `getScopeByKey()` unused | `:107`, `:150-159` | low |
+| `src/repositories/lockLeaseRepository.ts` | `markLeaseExpired()` sets `releasedAt`; token generated but never verified anywhere | `:81`, `:43` | low / high (no fencing) |
+| `src/services/lockCoordinatorService.ts` | Takeover leaves old lease `ACTIVE`; pessimistic `grantedVersion` not incremented; optimistic winners not holders; release ignores expiry; renew re-check uses pre-transaction `now` | `:159-165`, `:268`, `:167-258`, `:364-408`, `:317`/`:332` | medium / high |
+| `src/services/dashboardService.ts` | Viewer can see current holder id/expiry of scopes she once touched; every visible lease's token is serialised | `:41-50`, `:53` | low / medium |
+| `src/services/simulationService.ts` | Acts as demo users including the viewer; optimistic winners never released | `:62`, `:82` | low |
+| `src/hooks/useLockDashboard.ts` | Correct invalidation; 5 s polling re-reads but never expires anything | `:39` | — |
+| `src/components/dashboard/DashboardShell.tsx` | Conflict outcomes (HTTP 200) shown as warnings correctly | `:116-128` | — |
+
+## If you only have ten minutes
+
+Read `src/services/lockCoordinatorService.ts:76-302` (acquire — note where the row lock is taken and which branch skips `assignActiveHolder`), then `src/lib/auth/permissions.ts:40-45` (who may release), then `src/services/lockCoordinatorService.ts:410-460` (the sweep, the best-built piece). That covers every coordination decision and the two biggest gaps.
